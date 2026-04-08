@@ -7,8 +7,17 @@
 #include "shm_segment.h"
 
 /*
- * Shared header stored at the beginning of the mapped shared-memory region.
- * This is internal (not part of the public API) but is used by region + segment code.
+ * INTERNAL LAYOUT (REGION HEADER)
+ *
+ * The shared memory region is one contiguous mmap()'d block. The very first bytes
+ * of that block are reserved for this header, which is shared by all processes.
+ *
+ * - Provides a stable, discoverable metadata area for the whole region.
+ * - Stores allocator state (bump-pointer) so allocations are consistent.
+ * - Stores the segment table so any process can find segments by name.
+ *
+ * Placement:
+ *   region->base points to the start of mmap() and header == (shm_header_t*)base.
  */
 typedef struct
 {
@@ -20,6 +29,12 @@ typedef struct
     shm_segment_desc_t segments[MAX_SEGMENTS];
 } shm_header_t;
 
+/*
+ * INTERNAL REGION HANDLE
+ *
+ * This is the in-process bookkeeping for a mapped region. The pointer fields
+ * (base/header) are process-local addresses, but they refer to shared pages.
+ */
 struct shm_region
 {
     void *base; /* mmap base */

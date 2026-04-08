@@ -1,7 +1,7 @@
 CC=gcc
 CFLAGS=-Iinclude -pthread
 
-SRC=src/shm_region.c src/shm_lock.c src/shm_segment.c
+SRC=src/shm_region.c src/shm_lock_generic.c src/shm_segment.c
 OBJ=$(SRC:.c=.o)
 
 all: demo

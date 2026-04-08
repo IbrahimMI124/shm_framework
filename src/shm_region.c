@@ -10,10 +10,25 @@
 
 #define SHM_PERMS 0666
 
-/* TODO: implement using shm_open + mmap */
+/*
+ * REGION RUNTIME
+ *
+ * A region is the fundamental shared memory object:
+ * - created/opened with shm_open(name)
+ * - resized with ftruncate(fd, size)
+ * - mapped into each process with mmap(..., MAP_SHARED, fd, 0)
+ *
+ * All processes share the same underlying physical pages. Each process gets
+ * its own virtual address (region->base), so we store cross-process references
+ * as offsets rather than raw pointers.
+ */
 shm_region_t *shm_region_create(const char *name, size_t size)
 {
     printf("shm_region_create called\n");
+    /*
+     * Create/open the shared memory object and size it.
+     * The returned fd behaves like a file descriptor.
+     */
     int fd = shm_open(name, O_CREAT | O_RDWR, SHM_PERMS);
     if (fd < 0)
     {
@@ -28,6 +43,10 @@ shm_region_t *shm_region_create(const char *name, size_t size)
         return NULL;
     }
 
+    /*
+     * Map the entire region as shared read/write. MAP_SHARED is what makes
+     * writes visible to other processes that map the same shm object.
+     */
     void *base = mmap(NULL, size,
                       PROT_READ | PROT_WRITE,
                       MAP_SHARED,
@@ -54,6 +73,11 @@ shm_region_t *shm_region_create(const char *name, size_t size)
     region->size = size;
     region->header = (shm_header_t *)base;
 
+    /*
+     * One-time initialization protocol:
+     * The first process that creates the region initializes the region header.
+     * Later processes just attach and must NOT reset this state.
+     */
     if (region->header->initialized != 1)
     {
         printf("Initializing shared memory region...\n");
@@ -71,6 +95,10 @@ shm_region_t *shm_region_create(const char *name, size_t size)
 shm_region_t *shm_region_attach(const char *name)
 {
     printf("shm_region_attach called\n");
+    /*
+     * Attach means: open existing shm object, discover its size, mmap it.
+     * We avoid ftruncate here because followers should not resize the region.
+     */
     int fd = shm_open(name, O_RDWR, SHM_PERMS);
     if (fd < 0)
     {
@@ -94,6 +122,7 @@ shm_region_t *shm_region_attach(const char *name)
         return NULL;
     }
 
+    /* Map the region into this process. */
     void *base = mmap(NULL, size,
                       PROT_READ | PROT_WRITE,
                       MAP_SHARED,
@@ -121,6 +150,7 @@ shm_region_t *shm_region_attach(const char *name)
     region->size = size;
     region->header = (shm_header_t *)base;
 
+    /* Followers require that the creator already initialized the region header. */
     if (region->header->initialized != 1)
     {
         fprintf(stderr, "shared memory region not initialized\n");
@@ -135,6 +165,10 @@ shm_region_t *shm_region_attach(const char *name)
 int shm_region_destroy(const char *name)
 {
     printf("shm_region_destroy called\n");
+    /*
+     * Unlink removes the shm object's name. Existing mappings continue to work
+     * until processes exit/unmap, but future shm_open(name) will fail.
+     */
     if (shm_unlink(name) < 0)
     {
         perror("shm_unlink");
@@ -145,6 +179,17 @@ int shm_region_destroy(const char *name)
 
 void *shm_alloc(shm_region_t *region, size_t size)
 {
+    /*
+     * SIMPLE BUMP ALLOCATOR
+     *
+     * - Carves out bytes linearly from the region.
+     * - Never frees or moves allocations (stable addresses).
+     * - Uses the shared region header's next_free_offset so all processes
+     *   agree on what is allocated.
+     *
+     * NOTE: This is NOT concurrency-safe if multiple processes allocate at
+     * the same time. The intended use is single-creator initialization.
+     */
     size = (size + 7) & ~7; // 8-byte alignment
     size_t offset = region->header->next_free_offset;
     if (offset + size > region->header->total_size)
@@ -163,10 +208,12 @@ void *shm_base(shm_region_t *region)
 
 void *shm_ptr(shm_region_t *region, shm_offset_t offset)
 {
+    /* Offset -> pointer reconstruction for the current process mapping. */
     return (char *)region->base + offset;
 }
 
 shm_offset_t shm_offset(shm_region_t *region, void *ptr)
 {
+    /* Pointer -> offset conversion for storing references in shared memory. */
     return (char *)ptr - (char *)region->base;
 }

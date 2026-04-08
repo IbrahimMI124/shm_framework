@@ -1,22 +1,42 @@
 #include "shm_region.h"
 #include "shm_segment.h"
-#include "shm_lock.h"
+#include "shm_lock_generic.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h> /* fork */
 
-typedef struct
-{
-    int counter;
-} nolock_counter_t;
+/*
+ * DEMO PURPOSE
+ *
+ * This program demonstrates the framework's intended usage:
+ * 1) A single creator process creates the shared region and initializes named
+ *    segments (fixed-size blocks) inside it.
+ * 2) Multiple worker processes (children) attach to the same region, open the
+ *    segments by name via the shared segment table, and update shared data.
+ * 3) One segment is intentionally left unlocked to show lost updates (data races).
+ * 4) Another segment uses striped locks so multiple processes can lock different
+ *    locations (indices) concurrently while still being correct.
+ */
 
 typedef struct
 {
-    int initialized;
-    shm_mutex_t lock;
-    int counter;
-} mutex_counter_t;
+    int values[1024];
+} int_array_1024_t;
+
+/*
+ * CHILD WORKER
+ *
+ * - Attaches to the already-created shared memory region.
+ * - Resolves two segments by name:
+ *   - "arr_nolock": raw payload with no locking (unsafe)
+ *   - "arr_mutex_striped": segment with a segment-local header + an array of
+ *     locks + payload. We open it as a handle so we always use its configured
+ *     lock kind.
+ * - For each iteration, we pick a random index and increment it in both arrays.
+ *   The locked segment uses shm_segment_lock_index(), which maps index -> stripe
+ *   and acquires only that stripe lock.
+ */
 
 static void child_work(const char *name, int iters)
 {
@@ -26,27 +46,49 @@ static void child_work(const char *name, int iters)
         _exit(2);
     }
 
-    nolock_counter_t *nl = (nolock_counter_t *)shm_segment_get(r, "counter_nolock");
-    mutex_counter_t *mx = (mutex_counter_t *)shm_segment_get(r, "counter_mutex");
-    if (!nl || !mx)
+    int_array_1024_t *nl = (int_array_1024_t *)shm_segment_get(r, "arr_nolock");
+    shm_segment_t *seg = shm_segment_open(r, "arr_mutex_striped");
+    int_array_1024_t *mx = (int_array_1024_t *)shm_segment_payload(seg);
+    if (!nl || !seg || !mx)
     {
         _exit(3);
     }
 
+    unsigned int seed = (unsigned int)getpid();
+
     for (int i = 0; i < iters; i++)
     {
-        nl->counter++; /* intentionally unsafe */
+        size_t idx = (size_t)(rand_r(&seed) % 1024);
+        /*
+         * This increment is intentionally unsafe:
+         * ++ is a read-modify-write sequence and concurrent processes can lose
+         * updates when they interleave.
+         */
+        nl->values[idx]++;
 
-        shm_mutex_lock(&mx->lock);
-        mx->counter++;
-        shm_mutex_unlock(&mx->lock);
+        /*
+         * This increment is protected by the segment's striped locks.
+         * Different indices usually map to different stripes, allowing parallel
+         * updates to different parts of the array.
+         */
+        shm_segment_lock_index(seg, SHM_LOCK_WRITE, idx);
+        mx->values[idx]++;
+        shm_segment_unlock_index(seg, idx);
     }
 
+    shm_segment_close(seg);
     _exit(0);
 }
 
 int main(void)
 {
+    /*
+     * CREATOR PROCESS
+     *
+     * Creates a shared memory region and initializes segments.
+     * Re-running the demo is safe because segment creation is idempotent
+     * (existing segments are reused if configuration matches).
+     */
     const char *shm_name = "/myshm";
     const int children = 8;
     const int iters = 200000;
@@ -57,38 +99,54 @@ int main(void)
         return 1;
     }
 
-    /* Creator initializes named segments once */
+    /*
+     * Segment 1: plain shared array with NO locking.
+     * This is here only to show what goes wrong without synchronization.
+     */
     shm_offset_t off;
-    if (shm_segment_create(region, "counter_nolock", sizeof(nolock_counter_t), &off) != 0)
-    {
-        return 1;
-    }
-    if (shm_segment_create(region, "counter_mutex", sizeof(mutex_counter_t), &off) != 0)
+    if (shm_segment_create(region, "arr_nolock", sizeof(int_array_1024_t), &off) != 0)
     {
         return 1;
     }
 
-    nolock_counter_t *nl = (nolock_counter_t *)shm_segment_get(region, "counter_nolock");
-    mutex_counter_t *mx = (mutex_counter_t *)shm_segment_get(region, "counter_mutex");
-    if (!nl || !mx)
+    /*
+     * Segment 2: same array payload, but protected by striped locks.
+     *
+     * Configuration:
+     * - lock kind: mutex (exclusive)
+     * - lock_count: 64 stripes
+     * - stripe_shift: 4  => stripe size is 16 indices per lock
+     *
+     * This allows multiple processes to lock different parts of the array
+     * concurrently (different stripes) while still being correct.
+     */
+    if (shm_segment_create_ex(region,
+                             "arr_mutex_striped",
+                             sizeof(int_array_1024_t),
+                             SHM_LOCK_MUTEX,
+                             64,
+                             4) != 0)
     {
         return 1;
     }
 
-    nl->counter = 0;
-    mx->counter = 0;
-    if (!mx->initialized)
+    int_array_1024_t *nl = (int_array_1024_t *)shm_segment_get(region, "arr_nolock");
+    shm_segment_t *seg = shm_segment_open(region, "arr_mutex_striped");
+    int_array_1024_t *mx = (int_array_1024_t *)shm_segment_payload(seg);
+    if (!nl || !seg || !mx)
     {
-        if (shm_mutex_init(&mx->lock) != 0)
-        {
-            perror("shm_mutex_init");
-            return 1;
-        }
-        mx->initialized = 1;
+        return 1;
+    }
+
+    for (int i = 0; i < 1024; i++)
+    {
+        nl->values[i] = 0;
+        mx->values[i] = 0;
     }
 
     for (int i = 0; i < children; i++)
     {
+        /* Fork N worker processes that attach/open and then update shared data. */
         pid_t pid = fork();
         if (pid == 0)
         {
@@ -108,9 +166,25 @@ int main(void)
     }
 
     long expected = (long)children * (long)iters;
+    long sum_nl = 0;
+    long sum_mx = 0;
+    for (int i = 0; i < 1024; i++)
+    {
+        sum_nl += nl->values[i];
+        sum_mx += mx->values[i];
+    }
+
     printf("Expected increments: %ld\n", expected);
-    printf("No-lock counter:    %d\n", nl->counter);
-    printf("Mutex counter:      %d\n", mx->counter);
+    printf("No-lock array sum:   %ld\n", sum_nl);
+    printf("Mutex-striped sum:   %ld\n", sum_mx);
+
+    /*
+     * Expected output meaning:
+     * - Mutex-striped sum should equal expected.
+     * - No-lock sum is typically less due to lost updates (data races).
+     */
+
+    shm_segment_close(seg);
 
     /* Remove the named shared-memory object (mappings disappear on process exit). */
     shm_region_destroy(shm_name);
