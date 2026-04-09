@@ -17,6 +17,9 @@
  * 3) One segment is intentionally left unlocked to show lost updates (data races).
  * 4) Another segment uses striped locks so multiple processes can lock different
  *    locations (indices) concurrently while still being correct.
+ * 5) A third segment uses striped RW locks (read/write locks). Writers take a
+ *    write lock; readers can take a read lock. This demonstrates correctness
+ *    of the RW-lock path as well.
  */
 
 typedef struct
@@ -49,7 +52,9 @@ static void child_work(const char *name, int iters)
     int_array_1024_t *nl = (int_array_1024_t *)shm_segment_get(r, "arr_nolock");
     shm_segment_t *seg = shm_segment_open(r, "arr_mutex_striped");
     int_array_1024_t *mx = (int_array_1024_t *)shm_segment_payload(seg);
-    if (!nl || !seg || !mx)
+    shm_segment_t *seg_rw = shm_segment_open(r, "arr_rwlock_striped");
+    int_array_1024_t *rw = (int_array_1024_t *)shm_segment_payload(seg_rw);
+    if (!nl || !seg || !mx || !seg_rw || !rw)
     {
         _exit(3);
     }
@@ -74,9 +79,23 @@ static void child_work(const char *name, int iters)
         shm_segment_lock_index(seg, SHM_LOCK_WRITE, idx);
         mx->values[idx]++;
         shm_segment_unlock_index(seg, idx);
+
+        /* RW-lock segment: writers use a write lock for updates. */
+        shm_segment_lock_index(seg_rw, SHM_LOCK_WRITE, idx);
+        rw->values[idx]++;
+        shm_segment_unlock_index(seg_rw, idx);
+
+        /* Occasionally perform a read under a read lock (demonstration). */
+        if ((i & 0x3FFF) == 0)
+        {
+            shm_segment_lock_index(seg_rw, SHM_LOCK_READ, idx);
+            (void)rw->values[idx];
+            shm_segment_unlock_index(seg_rw, idx);
+        }
     }
 
     shm_segment_close(seg);
+    shm_segment_close(seg_rw);
     _exit(0);
 }
 
@@ -130,10 +149,26 @@ int main(void)
         return 1;
     }
 
+    /*
+     * Segment 3: striped RW locks.
+     * Same stripe geometry as the mutex segment, but with RW-lock semantics.
+     */
+    if (shm_segment_create_ex(region,
+                             "arr_rwlock_striped",
+                             sizeof(int_array_1024_t),
+                             SHM_LOCK_RWLOCK,
+                             64,
+                             4) != 0)
+    {
+        return 1;
+    }
+
     int_array_1024_t *nl = (int_array_1024_t *)shm_segment_get(region, "arr_nolock");
     shm_segment_t *seg = shm_segment_open(region, "arr_mutex_striped");
     int_array_1024_t *mx = (int_array_1024_t *)shm_segment_payload(seg);
-    if (!nl || !seg || !mx)
+    shm_segment_t *seg_rw = shm_segment_open(region, "arr_rwlock_striped");
+    int_array_1024_t *rw = (int_array_1024_t *)shm_segment_payload(seg_rw);
+    if (!nl || !seg || !mx || !seg_rw || !rw)
     {
         return 1;
     }
@@ -142,6 +177,7 @@ int main(void)
     {
         nl->values[i] = 0;
         mx->values[i] = 0;
+        rw->values[i] = 0;
     }
 
     for (int i = 0; i < children; i++)
@@ -168,23 +204,28 @@ int main(void)
     long expected = (long)children * (long)iters;
     long sum_nl = 0;
     long sum_mx = 0;
+    long sum_rw = 0;
     for (int i = 0; i < 1024; i++)
     {
         sum_nl += nl->values[i];
         sum_mx += mx->values[i];
+        sum_rw += rw->values[i];
     }
 
     printf("Expected increments: %ld\n", expected);
     printf("No-lock array sum:   %ld\n", sum_nl);
     printf("Mutex-striped sum:   %ld\n", sum_mx);
+    printf("RW-striped sum:      %ld\n", sum_rw);
 
     /*
      * Expected output meaning:
      * - Mutex-striped sum should equal expected.
+    * - RW-striped sum should equal expected.
      * - No-lock sum is typically less due to lost updates (data races).
      */
 
     shm_segment_close(seg);
+    shm_segment_close(seg_rw);
 
     /* Remove the named shared-memory object (mappings disappear on process exit). */
     shm_region_destroy(shm_name);
